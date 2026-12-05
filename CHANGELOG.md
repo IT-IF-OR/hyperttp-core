@@ -1,5 +1,11 @@
 # Changelog
 
+## [3.1.4]
+
+### Fixed
+
+- Restore distribution preparation during the build so publishing from `dist` includes `package.json` with corrected entry points, README, and LICENSE.
+
 ## [3.1.3] - 2026-12-02
 
 ### Performance
