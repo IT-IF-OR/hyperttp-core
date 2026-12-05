@@ -1,5 +1,15 @@
 import { performance } from "node:perf_hooks";
-import { HyperCore } from "../dist/index.js";
+const isDeno = typeof Deno !== "undefined";
+const isBun = typeof Bun !== "undefined";
+const useSource =
+  process.env.BENCH_CORE_SOURCE === "src" || (process.env.BENCH_CORE_SOURCE !== "dist" && isBun);
+const { HyperCore } = useSource
+  ? await import("../src/index.ts")
+  : await import("../dist/index.js");
+// Do not import Node's inspector on runtimes without compatible HeapProfiler support.
+const measureAllocations =
+  !isBun && !isDeno ? (await import("./allocations.mjs")).measureAllocations : undefined;
+const report = { serial: [], concurrency: [], allocations: [] };
 
 const PROTOCOL = "bench";
 const EMPTY_HEADERS = Object.freeze({});
@@ -294,6 +304,7 @@ async function runSerialSuite(cases, title) {
     });
   }
 
+  report.serial.push({ title, rows });
   printTable(title, rows, [
     { key: "scenario", label: "Scenario" },
     { key: "opsPerSecond", label: "ops/sec" },
@@ -301,6 +312,42 @@ async function runSerialSuite(cases, title) {
     { key: "p95Us", label: "p95 µs", digits: 2 },
     { key: "p99Us", label: "p99 µs", digits: 2 },
   ]);
+}
+
+async function runAllocationSuite(cases, title) {
+  const iterations = readPositiveInt("BENCH_ALLOCATION_ITERATIONS", 50_000);
+  const results = [];
+
+  for (const testCase of cases) {
+    const result = await measureAllocations(testCase.run, iterations);
+
+    results.push({
+      scenario: testCase.label,
+      ...result,
+    });
+  }
+
+  report.allocations.push({ title, rows: results });
+  printTable(title, results, [
+    { key: "scenario", label: "Scenario" },
+    { key: "mode", label: "Mode" },
+    { key: "iterations", label: "Iterations" },
+    { key: "sampledBytes", label: "Sampled bytes" },
+    { key: "bytesPerOperation", label: "Sampled B/op", digits: 2 },
+  ]);
+
+  for (const result of results) {
+    console.log(`\n${result.scenario} — top allocation sites`);
+
+    console.table(
+      (result.topSites ?? []).map((site) => ({
+        function: site.functionName,
+        file: site.url,
+        line: site.line,
+        sampledBytes: site.sampledBytes,
+      })),
+    );
+  }
 }
 
 async function runConcurrencySuite(cases) {
@@ -317,6 +364,7 @@ async function runConcurrencySuite(cases) {
     }
   }
 
+  report.concurrency = rows;
   printTable("Client concurrency", rows, [
     { key: "scenario", label: "Scenario" },
     { key: "concurrency", label: "Concurrency" },
@@ -325,7 +373,20 @@ async function runConcurrencySuite(cases) {
 }
 
 async function main() {
-  const runtime = typeof Bun !== "undefined" ? `Bun ${Bun.version}` : `Node ${process.version}`;
+  const runtime = isDeno
+    ? `Deno ${Deno.version.deno}`
+    : isBun
+      ? `Bun ${Bun.version}`
+      : `Node ${process.version}`;
+  report.runtime = runtime;
+  report.source = useSource ? "src" : "dist";
+  report.settings = {
+    warmupMs: WARMUP_MS,
+    durationMs: DURATION_MS,
+    concurrencyMs: CONCURRENCY_DURATION_MS,
+    latencySamples: LATENCY_SAMPLES,
+  };
+  console.log(`Core: ${report.source}`);
 
   console.log("HyperCore microbenchmark");
   console.log(`Runtime: ${runtime} (${process.platform}/${process.arch})`);
@@ -364,6 +425,21 @@ async function main() {
     await createClientCase("HyperCore / 1 onRequest", [
       createClientPlugin("request-1", { request: true }),
     ]),
+    await createClientCase(
+      "HyperCore / 4 onRequest plugins",
+      Array.from({ length: 4 }, (_, i) =>
+        createClientPlugin(`request-${i + 1}`, { request: true }),
+      ),
+    ),
+    await createClientCase("HyperCore / request + error", [
+      createClientPlugin("request-error", { request: true, error: true }),
+    ]),
+    await createClientCase(
+      "HyperCore / 4 onResponse plugins",
+      Array.from({ length: 4 }, (_, i) =>
+        createClientPlugin(`response-${i + 1}`, { response: true }),
+      ),
+    ),
     await createClientCase("HyperCore / 1 onResponse", [
       createClientPlugin("response-1", { response: true }),
     ]),
@@ -401,6 +477,9 @@ async function main() {
   const serverCases = [
     await createServerCase("Server / no plugins"),
     await createServerCase("Server / 1 empty plugin", [createServerPlugin("server-empty")]),
+    await createServerCase("Server / request + response", [
+      createServerPlugin("server-no-settlement", { request: true, response: true }),
+    ]),
     await createServerCase("Server / request + response + settled", [
       createServerPlugin("server-hooks", {
         request: true,
@@ -423,11 +502,23 @@ async function main() {
       concurrencyLabels.map((label) => clientCases.find((testCase) => testCase.label === label)),
     );
     await runSerialSuite(serverCases, "Server pipeline throughput and latency");
+    if (!measureAllocations || process.env.BENCH_SKIP_ALLOCATIONS === "1") {
+      console.log("\nSkipping V8 allocation sampling: disabled or unsupported by this runtime.");
+    } else {
+      if (process.env.BENCH_CLIENT_ALLOCATIONS === "1") {
+        await runAllocationSuite(clientCases, "Client pipeline allocations (V8 sampling)");
+      }
+      await runAllocationSuite(serverCases, "Server pipeline allocations (V8 sampling)");
+    }
   } finally {
     await Promise.allSettled([
       ...clientCases.map((testCase) => testCase.dispose()),
       ...serverCases.map((testCase) => testCase.dispose()),
     ]);
+  }
+  if (process.env.BENCH_JSON_PATH) {
+    const { writeFile } = await import("node:fs/promises");
+    await writeFile(process.env.BENCH_JSON_PATH, JSON.stringify(report, null, 2));
   }
 }
 

@@ -2,6 +2,7 @@ import { describe, it, expect, expectTypeOf, vi } from "vitest";
 import { HyperCore, HyperClientError } from "../src/index.js";
 import { RestProtocol, RestSender, TimeoutError } from "@hyperttp/protocol-rest";
 import type {
+  HyperPlugin,
   HyperProtocol,
   HyperSender,
   HyperTransport,
@@ -61,6 +62,192 @@ function makeCore(transport: HyperTransport = makeMockTransport()) {
 }
 
 describe("HyperCore (universal core)", () => {
+  it.each(["synchronous", "asynchronous"])(
+    "starts background response hooks before settlement after %s hooks without awaiting completion",
+    async (mode) => {
+      const core = makeCore();
+      const order: string[] = [];
+      const logger = vi.fn();
+      core.config.logger = logger;
+      let finish!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      core.use({
+        name: "foreground",
+        onRequest(_request, _plugin, ctx) {
+          ctx?.onSettled?.(() => {
+            order.push("settlement");
+          });
+        },
+        onResponse: mode === "asynchronous" ? async () => {} : () => {},
+      });
+      core.use({
+        name: "background",
+        mode: "background",
+        async onResponse(_response, _request, _plugin, ctx) {
+          order.push("background");
+          ctx?.onSettled?.(() => {
+            order.push("cleanup");
+          });
+          await gate;
+          order.push("completed");
+        },
+      });
+      try {
+        await core.rest.get("/background");
+        expect(order).toEqual(["background", "settlement", "cleanup"]);
+        expect(logger).not.toHaveBeenCalled();
+        finish();
+        await gate;
+        expect(order).toEqual(["background", "settlement", "cleanup", "completed"]);
+      } finally {
+        finish();
+        await core.destroy();
+      }
+    },
+  );
+
+  it.each(["request-only", "response", "error", "response+error"])(
+    "continues async request replacement and updates the context signal (%s)",
+    async (hooks) => {
+      const core = makeCore();
+      const signal = new AbortController().signal;
+      const order: string[] = [];
+      let retained: RequestContext | undefined;
+      core.use({
+        name: "replace",
+        async onRequest(request, _pluginCtx, ctx) {
+          retained = ctx;
+          order.push("replace");
+          await Promise.resolve();
+          return { ...request, signal, input: { method: "GET", url: "/replaced" } };
+        },
+      });
+      core.use({
+        name: "observe",
+        onRequest(request, _pluginCtx, ctx) {
+          order.push("observe");
+          expect(request.signal).toBe(signal);
+          expect(ctx?.signal).toBe(signal);
+          expect(ctx).toBe(retained);
+        },
+        onResponse: hooks.includes("response")
+          ? async () => {
+              await Promise.resolve();
+              order.push("response");
+            }
+          : undefined,
+        onError: hooks.includes("error")
+          ? () => {
+              throw new Error("Successful requests must not invoke error hooks");
+            }
+          : undefined,
+      });
+      try {
+        const response = await core.send({
+          protocol: "rest",
+          input: { method: "GET", url: "/original" },
+        });
+        expect(response.url).toBe("/replaced");
+        expect(order).toEqual(
+          hooks.includes("response") ? ["replace", "observe", "response"] : ["replace", "observe"],
+        );
+        expect(retained?.signal).toBe(signal);
+      } finally {
+        await core.destroy();
+      }
+    },
+  );
+
+  it("does not repeat response-only hooks after recovering an outgoing failure", async () => {
+    const failure = new Error("outgoing");
+    const recovered: UniversalResponse = {
+      protocol: "rest",
+      ok: true,
+      status: 200,
+      headers: {},
+      data: "recovered",
+    };
+    const core = makeCore();
+    const observed = vi.fn(() => {
+      throw failure;
+    });
+    const recover = vi.fn((_error: unknown) => recovered);
+    core.use({ name: "response-only", onResponse: observed, onError: recover });
+    try {
+      expect(await core.rest.get("/local")).toBe(recovered);
+      expect(observed).toHaveBeenCalledOnce();
+      expect(recover.mock.calls[0]?.[0]).toBe(failure);
+    } finally {
+      await core.destroy();
+    }
+  });
+
+  it("keeps the error hook plan unchanged when a request hook registers a plugin", async () => {
+    const failure = new Error("transport failed");
+    const late = vi.fn();
+    const transport = makeMockTransport();
+    transport.execute = async () => {
+      throw failure;
+    };
+    const core = makeCore(transport);
+    let registered = false;
+    core.use({
+      name: "register-late",
+      async onRequest() {
+        await Promise.resolve();
+        if (!registered) {
+          registered = true;
+          core.use({ name: "late-error", onError: late });
+        }
+      },
+    });
+    try {
+      await expect(core.rest.get("/first")).rejects.toBe(failure);
+      expect(late).not.toHaveBeenCalled();
+      await expect(core.rest.get("/second")).rejects.toBe(failure);
+      expect(late).toHaveBeenCalledOnce();
+    } finally {
+      await core.destroy();
+    }
+  });
+
+  it("uses one response-only plugin snapshot during an in-flight send", async () => {
+    let resume!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const transport = makeMockTransport();
+    const execute = transport.execute.bind(transport);
+    transport.execute = async (req) => {
+      entered();
+      await gate;
+      return execute(req);
+    };
+    const core = makeCore(transport);
+    const first = vi.fn();
+    const late = vi.fn();
+    core.use({ name: "first", onResponse: first });
+    try {
+      const pending = core.rest.get("/local");
+      await started;
+      core.use({ name: "late", onResponse: late });
+      resume();
+      await pending;
+      expect(first).toHaveBeenCalledOnce();
+      expect(late).not.toHaveBeenCalled();
+      await core.rest.get("/next");
+      expect(late).toHaveBeenCalledOnce();
+    } finally {
+      resume();
+      await core.destroy();
+    }
+  });
   it("dispatches via core.send through the registered sender", async () => {
     const core = makeCore();
     const res = await core.send<{ method: string; url: string }, { ok: boolean }>({
@@ -929,6 +1116,74 @@ describe("HyperCore lifecycle regressions", () => {
     await core.destroy();
   });
 
+  it.each([false, true])(
+    "preserves indexed request history across multiple replacements (recovery: %s)",
+    async (recover) => {
+      const core = makeCore(
+        recover
+          ? {
+              execute: async () => {
+                throw new Error("transport failed");
+              },
+              close() {},
+            }
+          : makeMockTransport(),
+      );
+      const requests: unknown[] = [];
+      const responses: unknown[] = [];
+      const errors: unknown[] = [];
+      let latest: unknown;
+      let responseOnlyRequest: unknown;
+      let errorOnlyRequest: unknown;
+
+      core.use({
+        name: "terminal-only",
+        onResponse(_response, req) {
+          responseOnlyRequest = req;
+        },
+        onError(_error, req) {
+          errorOnlyRequest = req;
+          return response();
+        },
+      });
+      for (let i = 0; i < 5; i++) {
+        core.use({
+          name: `history-${i}`,
+          onRequest(req) {
+            requests[i] = req;
+            if (i === 1 || i === 3) {
+              latest = { ...req };
+              return latest as typeof req;
+            }
+            latest = req;
+          },
+          async onResponse(_response, req) {
+            responses[i] = req;
+          },
+          onError(_error, req) {
+            errors[i] = req;
+          },
+        });
+      }
+
+      try {
+        await core.rest.get("/history");
+        for (let i = 0; i < requests.length; i++) {
+          expect(responses[i]).toBe(requests[i]);
+          if (recover) expect(errors[i]).toBe(requests[i]);
+        }
+        expect(requests[0]).toBe(requests[1]);
+        expect(requests[1]).not.toBe(requests[2]);
+        expect(requests[2]).toBe(requests[3]);
+        expect(requests[3]).not.toBe(requests[4]);
+        expect(responseOnlyRequest).toBe(latest);
+        if (recover) expect(errorOnlyRequest).toBe(latest);
+      } finally {
+        await core.destroy();
+      }
+    },
+  );
+
   it("deduplicates instances and rejects unsafe cross-core reuse before setup", async () => {
     const setup = vi.fn();
     const hook = vi.fn();
@@ -1077,5 +1332,290 @@ describe("HyperCore lifecycle regressions", () => {
       throw new Error("logger");
     };
     await expect(core.destroy()).resolves.toBeUndefined();
+  });
+
+  it("detects client hooks installed during plugin setup", async () => {
+    const calls: string[] = [];
+
+    const onRequest = vi.fn(() => {
+      calls.push("request");
+    });
+
+    const onResponse = vi.fn(() => {
+      calls.push("response");
+    });
+
+    let plugin!: HyperPlugin;
+
+    plugin = {
+      name: "setup-client-hooks",
+      setup() {
+        plugin.onRequest = onRequest;
+        plugin.onResponse = onResponse;
+      },
+    };
+
+    const core = makeCore();
+
+    try {
+      core.use(plugin);
+
+      await core.rest.get("/setup-hooks");
+
+      expect(onRequest).toHaveBeenCalledOnce();
+      expect(onResponse).toHaveBeenCalledOnce();
+      expect(calls).toEqual(["request", "response"]);
+    } finally {
+      await core.destroy();
+    }
+  });
+
+  it("keeps an onError-only plugin on the direct path and recovers failures", async () => {
+    const failure = new Error("transport failure");
+    let shouldFail = false;
+
+    const transport: HyperTransport = {
+      async execute(request) {
+        if (shouldFail) throw failure;
+
+        return {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+          },
+          url: request.url,
+          body: new TextEncoder().encode("{}"),
+        };
+      },
+      close: vi.fn(async () => {}),
+    };
+
+    const recovery: UniversalResponse = {
+      protocol: "rest",
+      ok: false,
+      status: 503,
+      headers: {},
+      url: "/recovered",
+      data: null,
+    };
+
+    const onError = vi.fn((_error: unknown) => recovery);
+
+    let plugin!: HyperPlugin;
+
+    plugin = {
+      name: "setup-error-only",
+      setup() {
+        plugin.onError = onError;
+      },
+    };
+
+    const core = makeCore(transport);
+
+    try {
+      core.use(plugin);
+
+      const success = await core.rest.get("/success");
+
+      expect(success.status).toBe(200);
+      expect(onError).not.toHaveBeenCalled();
+
+      shouldFail = true;
+
+      const recovered = await core.rest.get("/failure");
+
+      expect(recovered).toBe(recovery);
+      expect(onError).toHaveBeenCalledOnce();
+      expect(onError.mock.calls[0]?.[0]).toBe(failure);
+    } finally {
+      await core.destroy();
+    }
+  });
+
+  it("keeps client hooks bound to their registration-time callbacks", async () => {
+    const failure = new Error("transport failure");
+    let shouldFail = false;
+
+    const transport: HyperTransport = {
+      async execute(request) {
+        if (shouldFail) throw failure;
+
+        return {
+          status: 200,
+          headers: { "content-type": "application/json" },
+          url: request.url,
+          body: new TextEncoder().encode("{}"),
+        };
+      },
+      close: vi.fn(async () => {}),
+    };
+
+    const recovery: UniversalResponse = {
+      protocol: "rest",
+      ok: false,
+      status: 503,
+      headers: {},
+      url: "/recovered",
+      data: null,
+    };
+
+    let plugin!: HyperPlugin;
+
+    const originalOnRequest = vi.fn(function (this: HyperPlugin) {
+      expect(this).toBe(plugin);
+    });
+
+    const originalOnResponse = vi.fn(function (this: HyperPlugin) {
+      expect(this).toBe(plugin);
+    });
+
+    const originalOnError = vi.fn(function (this: HyperPlugin) {
+      expect(this).toBe(plugin);
+      return recovery;
+    });
+
+    const replacementOnRequest = vi.fn();
+    const replacementOnResponse = vi.fn();
+    const replacementOnError = vi.fn();
+
+    plugin = {
+      name: "registration-time-hooks",
+      onRequest: originalOnRequest,
+      onResponse: originalOnResponse,
+      onError: originalOnError,
+    };
+
+    const core = makeCore(transport);
+
+    try {
+      core.use(plugin);
+
+      plugin.onRequest = replacementOnRequest;
+      plugin.onResponse = replacementOnResponse;
+      plugin.onError = replacementOnError;
+
+      await core.rest.get("/success");
+
+      expect(originalOnRequest).toHaveBeenCalledOnce();
+      expect(originalOnResponse).toHaveBeenCalledOnce();
+
+      shouldFail = true;
+
+      const recovered = await core.rest.get("/failure");
+
+      expect(recovered).toBe(recovery);
+      expect(originalOnRequest).toHaveBeenCalledTimes(2);
+      expect(originalOnResponse).toHaveBeenCalledTimes(2);
+      expect(originalOnError).toHaveBeenCalledOnce();
+
+      expect(replacementOnRequest).not.toHaveBeenCalled();
+      expect(replacementOnResponse).not.toHaveBeenCalled();
+      expect(replacementOnError).not.toHaveBeenCalled();
+    } finally {
+      await core.destroy();
+    }
+  });
+
+  it("ignores client hooks added after plugin registration", async () => {
+    const failure = new Error("transport failure");
+    let shouldFail = false;
+
+    const transport: HyperTransport = {
+      async execute(request) {
+        if (shouldFail) throw failure;
+
+        return {
+          status: 200,
+          headers: { "content-type": "application/json" },
+          url: request.url,
+          body: new TextEncoder().encode("{}"),
+        };
+      },
+      close: vi.fn(async () => {}),
+    };
+
+    const plugin: HyperPlugin = {
+      name: "late-client-hooks",
+    };
+
+    const onRequest = vi.fn();
+    const onResponse = vi.fn();
+    const onError = vi.fn();
+
+    const core = makeCore(transport);
+
+    try {
+      core.use(plugin);
+
+      plugin.onRequest = onRequest;
+      plugin.onResponse = onResponse;
+      plugin.onError = onError;
+
+      const success = await core.rest.get("/success");
+
+      expect(success.status).toBe(200);
+      expect(onRequest).not.toHaveBeenCalled();
+      expect(onResponse).not.toHaveBeenCalled();
+      expect(onError).not.toHaveBeenCalled();
+
+      shouldFail = true;
+
+      await expect(core.rest.get("/failure")).rejects.toBe(failure);
+
+      expect(onRequest).not.toHaveBeenCalled();
+      expect(onResponse).not.toHaveBeenCalled();
+      expect(onError).not.toHaveBeenCalled();
+    } finally {
+      await core.destroy();
+    }
+  });
+
+  it("preserves each plugin request identity in onError after replacements", async () => {
+    const failure = new Error("transport failed");
+    const core = makeCore({
+      execute: async () => {
+        throw failure;
+      },
+    });
+
+    let firstRequest: unknown;
+    let secondRequest: unknown;
+    let firstErrorRequest: unknown;
+    let secondErrorRequest: unknown;
+
+    core.use({
+      name: "first",
+      onRequest(req) {
+        firstRequest = req;
+        return { ...req };
+      },
+      onError(_error, req) {
+        firstErrorRequest = req;
+      },
+    });
+
+    core.use({
+      name: "second",
+      onRequest(req) {
+        secondRequest = req;
+        return { ...req };
+      },
+      onError(_error, req) {
+        secondErrorRequest = req;
+        return response();
+      },
+    });
+
+    try {
+      const result = await core.rest.get("/identity");
+
+      expect(result.data).toBe("ok");
+
+      expect(firstRequest).not.toBe(secondRequest);
+      expect(firstErrorRequest).toBe(firstRequest);
+      expect(secondErrorRequest).toBe(secondRequest);
+    } finally {
+      await core.destroy();
+    }
   });
 });

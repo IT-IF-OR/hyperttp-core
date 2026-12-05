@@ -70,7 +70,7 @@ protocol packages. New I/O implementations should be transport packages.
 npm install @hyperttp/core @hyperttp/types
 ```
 
-Core requires `@hyperttp/types@^0.5.0`. Shared lifecycle and plugin contracts are exported
+Core requires `@hyperttp/types@^0.5.8`. Shared lifecycle and plugin contracts are exported
 from that package, including `CorePluginFactory`, `RequestOutcome`, `ServerPluginContext`
 and `ServerRequestOutcome`. Use `HyperProtocolName` for protocol identifiers;
 `SenderProtocol` remains a deprecated compatibility alias.
@@ -251,6 +251,28 @@ The `@hyperttp/transport-node` `FetchTransport` supports REST client requests an
 `listen()`; Bun and Deno use it only after their runtime-specific transports are unavailable.
 Browser and edge runtimes use the `@hyperttp/transport-node/fetch` subpath, which keeps the
 Node.js server and HTTP/2 modules out of browser bundles.
+
+For REST clients with top-level `http2: true`, the core first tries the runtime's
+HTTP/2-capable adapter: `BunTransport` on Bun, `UndiciTransport` on Node.js and
+`DenoTransport` on Deno. If it is unavailable or incompatible, it tries
+`Http2Transport`. BunTransport keeps its HTTP/2 client backend inside the same
+transport, using Bun's `node:http2` implementation rather than outgoing `fetch`.
+The core forwards `http2: true` as `network.http2: true` without mutating the
+caller's configuration. This overrides a conflicting `network.http2`.
+
+Candidates declare application protocols and HTTP versions through
+`supports(capability, role)`, for example `supports("rest", "client")` and
+`supports("http/2", "server")`. The role defaults to `"client"`. Selection checks
+these declarations rather than constructor names; `"http/3"` is reserved and
+currently unsupported by the supplied transports. Custom transports must also
+declare HTTP/2 support when it is explicitly requested.
+
+HTTP/2 REST listeners prefer `BunTransport` on Bun; Node.js and Deno use
+`Http2Transport`. gRPC and shared REST/gRPC transports still require
+`Http2Transport`. Missing HTTP/2 adapters do not silently select the generic fetch
+fallback. Browser negotiation remains controlled by the browser. Native clients
+may negotiate HTTP/1.1 with a server that does not support HTTP/2; Undici's HTTP/2
+support uses HTTPS ALPN, not cleartext h2c.
 
 A transport can also be supplied explicitly:
 

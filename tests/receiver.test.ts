@@ -81,6 +81,75 @@ describe("receiver manager", () => {
 });
 
 describe("HyperProtocol unified module", () => {
+  it.each(Array.from({ length: 16 }, (_, mask) => mask))(
+    "preserves receiver stages and retained contexts with async mask %s",
+    async (mask) => {
+      const transport = new MockServerTransport();
+      const core = new HyperCore(
+        mask & 8 ? { plugins: [{ name: "lifecycle", onServerRequest() {} }] } : {},
+        transport,
+      );
+      const contexts: ServerRequestContext[] = [];
+      const events: string[] = [];
+      const response: TransportResponse = { status: 200, headers: {}, body: null };
+      core.registerReceiver({
+        protocol: "rest",
+        receive(request, ctx) {
+          contexts.push(ctx);
+          events.push("receive");
+          ctx.meta.url = request.url;
+          return mask & 1 ? Promise.resolve(request.url) : request.url;
+        },
+        handle(request, ctx) {
+          expect(ctx).toBe(contexts[contexts.length - 1]);
+          events.push("handle");
+          return mask & 2 ? Promise.resolve(request) : request;
+        },
+        respond(_value, ctx) {
+          expect(ctx).toBe(contexts[contexts.length - 1]);
+          events.push("respond");
+          return mask & 4 ? Promise.resolve(response) : response;
+        },
+      });
+      try {
+        await core.listen({ protocol: "rest" });
+        expect(await transport.onRequest!(makeRawRequest({ url: "/first" }))).toBe(response);
+        expect(await transport.onRequest!(makeRawRequest({ url: "/second" }))).toBe(response);
+        expect(events).toEqual(["receive", "handle", "respond", "receive", "handle", "respond"]);
+        expect(contexts[0]).not.toBe(contexts[1]);
+        expect(contexts[0]!.meta.url).toBe("/first");
+        expect(contexts[1]!.meta.url).toBe("/second");
+      } finally {
+        await core.destroy();
+      }
+    },
+  );
+
+  it.each(["route", "receive", "handle", "respond"] as const)(
+    "returns synchronous %s failures as rejected promises",
+    async (stage) => {
+      const transport = new MockServerTransport();
+      const core = new HyperCore({}, transport);
+      const failure = new Error(stage);
+      const fail = () => {
+        throw failure;
+      };
+      core.registerReceiver({
+        protocol: "rest",
+        receive: stage === "receive" ? fail : (request) => request,
+        handle: stage === "handle" ? fail : (request) => request,
+        respond: stage === "respond" ? fail : () => ({ status: 200, headers: {} }),
+      });
+      try {
+        await core.listen({ protocol: "rest", route: stage === "route" ? fail : undefined });
+        const pending = transport.onRequest!(makeRawRequest());
+        expect(pending).toBeInstanceOf(Promise);
+        await expect(pending).rejects.toBe(failure);
+      } finally {
+        await core.destroy();
+      }
+    },
+  );
   it("registers a unified protocol and exposes both sides", () => {
     const core = new HyperCore({ protocols: [RestProtocol] }, new MockServerTransport());
 

@@ -6,12 +6,12 @@ export class HyperClientError extends Error {
   /**
    * @ru Создает ошибку Hyperttp с дополнительным сетевым контекстом.
    * @en Creates a Hyperttp error with optional network context.
-   * @param message - Человекочитаемое описание ошибки. @en Human-readable error description.
-   * @param code - Машиночитаемый код ошибки. @en Machine-readable error code.
-   * @param statusCode - Связанный HTTP-статус, если есть. @en Associated HTTP status, when available.
-   * @param originalError - Исходная ошибка как `cause`. @en Original error exposed as `cause`.
-   * @param url - URL, связанный с ошибкой. @en URL associated with the error.
-   * @param method - HTTP-метод, связанный с ошибкой. @en HTTP method associated with the error.
+   * @param message - Human-readable error description.
+   * @param code - Machine-readable error code; defaults to HYPER_ERROR.
+   * @param statusCode - Associated HTTP status, when available.
+   * @param originalError - Original error also exposed as cause.
+   * @param url - URL associated with the error.
+   * @param method - HTTP method associated with the error.
    */
   constructor(
     message: string,
@@ -27,8 +27,12 @@ export class HyperClientError extends Error {
   }
 
   /**
-   * @ru Проверяет, является ли ошибка экземпляром HyperClientError (безопасно для разрозненных бандлов).
-   * @en Checks if an error is a HyperClientError instance (bundle boundary safe).
+   * @ru Проверяет экземпляр HyperClientError или Error с кодом HYPER_ERROR.
+   * Экземпляры из другой копии пакета с иным кодом не распознаются по коду.
+   * @en Checks for a HyperClientError instance or an Error with code HYPER_ERROR.
+   * Instances from another package copy with a different code do not match by code.
+   * @param err - The value to inspect.
+   * @returns Whether the value matches the instance or fallback code check.
    */
   public static isHyperClientError(err: unknown): err is HyperClientError {
     return (
@@ -46,8 +50,8 @@ export class TimeoutError extends HyperClientError {
   /**
    * @ru Создает ошибку таймаута для указанного URL.
    * @en Creates a timeout error for the given URL.
-   * @param url - URL запроса с истекшим таймаутом. @en URL of the timed-out request.
-   * @param timeout - Лимит времени в миллисекундах. @en Time limit in milliseconds.
+   * @param url - URL of the timed-out request.
+   * @param timeout - Time limit in milliseconds.
    */
   constructor(url: string, timeout: number) {
     super(`Timeout after ${timeout}ms`, "TIMEOUT", 408, undefined, url);
@@ -56,8 +60,10 @@ export class TimeoutError extends HyperClientError {
   }
 
   /**
-   * @ru Проверяет, является ли ошибка экземпляром TimeoutError.
-   * @en Checks if an error is a TimeoutError instance.
+   * @ru Проверяет экземпляр TimeoutError или Error с кодом TIMEOUT.
+   * @en Checks for a TimeoutError instance or an Error with code TIMEOUT.
+   * @param err - The value to inspect.
+   * @returns Whether the value matches the instance or fallback code check.
    */
   public static isTimeoutError(err: unknown): err is TimeoutError {
     return (

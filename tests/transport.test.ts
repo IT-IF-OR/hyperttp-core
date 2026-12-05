@@ -17,7 +17,7 @@ import {
 import { isModuleNotFoundError } from "../src/utils/modules.js";
 import * as modules from "../src/utils/modules.js";
 import { FetchTransport, Http2Transport } from "@hyperttp/transport-node";
-import type { HyperSender, HyperTransport, TransportRequest } from "@hyperttp/types";
+import type { HyperSender, HyperTransport, TransportRequest, TransportRole } from "@hyperttp/types";
 
 afterEach(() => {
   resetCachedTransport();
@@ -25,6 +25,12 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+/**
+ * @ru Создаёт тестовую ошибку Node об отсутствии указанного пакета.
+ * @en Creates a Node-style missing-package error for tests.
+ * @param specifier - The missing package specifier.
+ * @returns An error carrying the ERR_MODULE_NOT_FOUND code.
+ */
 function createModuleNotFoundError(specifier: string): Error {
   return Object.assign(
     new Error(`Cannot find package '${specifier}' imported from '/test/importer.js'`),
@@ -32,16 +38,32 @@ function createModuleNotFoundError(specifier: string): Error {
   );
 }
 
-function mockMissingUndiciTransport(): void {
+/**
+ * @ru Имитирует отсутствие REST-транспортов Bun, Deno и Undici,
+ * сохраняя реальную загрузку transport-node для проверки FetchTransport fallback.
+ * @en Simulates missing Bun, Deno and Undici REST transports while retaining
+ * real transport-node loading to test the FetchTransport fallback.
+ */
+function mockMissingNativeRestTransport(): void {
   const actualDynamicImport = modules.dynamicImport;
   vi.spyOn(modules, "dynamicImport").mockImplementation(async (specifier) => {
-    if (specifier === "@hyperttp/transport-undici") {
+    if (
+      specifier === "@hyperttp/transport-undici" ||
+      specifier === "@hyperttp/transport-bun" ||
+      specifier === "@hyperttp/transport-deno"
+    ) {
       throw createModuleNotFoundError(specifier);
     }
     return actualDynamicImport(specifier);
   });
 }
 
+/**
+ * @ru Создаёт REST-запрос с возможностью переопределения тестовых полей.
+ * @en Creates a REST request with optional test-specific field overrides.
+ * @param overrides - Fields to replace in the default GET request.
+ * @returns A transport request for the test.
+ */
 function makeRequest(overrides: Partial<TransportRequest> = {}): TransportRequest {
   return {
     method: "GET",
@@ -69,6 +91,37 @@ describe("isModuleNotFoundError", () => {
         "@hyperttp/transport-bun",
       ),
     ).toBe(false);
+  });
+
+  it("recognizes an undeclared Deno package", () => {
+    const error = Object.assign(
+      new TypeError(
+        'Import "@hyperttp/transport-webrtc" not a dependency\n    at file:///test.ts:1:1',
+      ),
+      { code: "ERR_MODULE_NOT_FOUND" },
+    );
+    expect(isModuleNotFoundError(error, "@hyperttp/transport-webrtc")).toBe(true);
+    expect(isModuleNotFoundError(error, "@hyperttp/transport-bun")).toBe(false);
+  });
+
+  it("recognizes a missing package loaded through Deno's Vite runner", () => {
+    const error = new TypeError(
+      "Unable to load /test/node_modules/vitest/dist/@hyperttp/transport-webrtc\n" +
+        "  Caused by:\n    No such file or directory (os error 2)",
+    );
+    expect(isModuleNotFoundError(error, "@hyperttp/transport-webrtc")).toBe(true);
+    expect(isModuleNotFoundError(error, "@hyperttp/transport-bun")).toBe(false);
+  });
+
+  it("does not swallow missing internal files or other Deno load failures", () => {
+    const specifier = "@hyperttp/transport-webrtc";
+    for (const message of [
+      `Unable to load /test/${specifier}/internal.js\n  Caused by:\n    No such file or directory (os error 2)`,
+      `Unable to load /test/${specifier}\n  Caused by:\n    Permission denied (os error 13)`,
+      `Import "${specifier}/internal.js" not a dependency`,
+    ]) {
+      expect(isModuleNotFoundError(new TypeError(message), specifier)).toBe(false);
+    }
   });
 
   it("does not recognize generic errors", () => {
@@ -149,35 +202,136 @@ describe("resolveTransport automatic selection", () => {
     }
   });
 
-  it("prefers native HTTP/2 REST transports but retains the HTTP/2 transport for gRPC", async () => {
-    class MockUndiciTransport {
+  it("prefers runtime HTTP/2 REST clients and role-compatible listeners", async () => {
+    const received: unknown[] = [];
+    class MockNativeTransport {
       readonly protocols = ["rest"] as const;
       execute = vi.fn();
+      supports(capability: string, role: TransportRole = "client") {
+        return role === "client" && (capability === "rest" || capability === "http/2");
+      }
+      constructor(options: unknown) {
+        received.push(options);
+      }
+    }
+    class MockBunTransport extends MockNativeTransport {
+      listen = vi.fn();
+      override supports(capability: string, _role: TransportRole = "client") {
+        return capability === "rest" || capability === "http/2";
+      }
     }
     class MockHttp2Transport {
       readonly protocols = ["rest", "grpc"] as const;
+      supports(capability: string) {
+        return capability === "rest" || capability === "grpc" || capability === "http/2";
+      }
       execute = vi.fn();
       listen = vi.fn();
+      constructor(options: unknown) {
+        received.push(options);
+      }
     }
     vi.spyOn(modules, "dynamicImport").mockImplementation(async (pkg) => {
-      if (pkg === "@hyperttp/transport-undici") {
-        return { UndiciTransport: MockUndiciTransport };
-      }
-      if (pkg === "@hyperttp/transport-node") {
-        return { Http2Transport: MockHttp2Transport, GrpcTransport: MockHttp2Transport };
-      }
-      throw Object.assign(new Error(`Cannot find module "${pkg}"`), {
-        code: "ERR_MODULE_NOT_FOUND",
-      });
+      if (pkg === "@hyperttp/transport-undici") return { UndiciTransport: MockNativeTransport };
+      if (pkg === "@hyperttp/transport-deno") return { DenoTransport: MockNativeTransport };
+      if (pkg === "@hyperttp/transport-bun") return { BunTransport: MockBunTransport };
+      if (pkg === "@hyperttp/transport-node") return { Http2Transport: MockHttp2Transport };
+      throw createModuleNotFoundError(pkg);
     });
 
-    expect(await resolveTransport("rest", { http2: true })).toBeInstanceOf(MockHttp2Transport);
+    const network = { timeout: 123, http2: false };
+    const options = { http2: true, network };
+    const client = await resolveTransport("rest", options);
+    expect(client).toBeInstanceOf(
+      CURRENT_RUNTIME === "bun" ? MockBunTransport : MockNativeTransport,
+    );
+    expect(received[0]).toMatchObject({ http2: true, network: { timeout: 123, http2: true } });
+    expect(options.network).toBe(network);
+    expect(network.http2).toBe(false);
     expect(await resolveTransport("rest", { http2: true, requireListen: true })).toBeInstanceOf(
-      MockHttp2Transport,
+      CURRENT_RUNTIME === "bun" ? MockBunTransport : MockHttp2Transport,
     );
     expect(await resolveTransport("grpc", { http2: true })).toBeInstanceOf(MockHttp2Transport);
     expect(await resolveTransportForProtocols(["rest", "grpc"], { http2: true })).toBeInstanceOf(
       MockHttp2Transport,
+    );
+  });
+
+  it("falls back to Http2Transport when the runtime HTTP/2 package is missing", async () => {
+    class MockHttp2Transport {
+      readonly protocols = ["rest", "grpc"] as const;
+      supports(capability: string) {
+        return capability === "rest" || capability === "grpc" || capability === "http/2";
+      }
+      execute = vi.fn();
+    }
+    vi.spyOn(modules, "dynamicImport").mockImplementation(async (pkg) => {
+      if (pkg === "@hyperttp/transport-node") return { Http2Transport: MockHttp2Transport };
+      throw createModuleNotFoundError(pkg);
+    });
+    expect(await resolveTransport("rest", { http2: true })).toBeInstanceOf(MockHttp2Transport);
+  });
+
+  it("does not silently select an HTTP/1-only client when HTTP/2 candidates are unavailable", async () => {
+    const imports = vi.spyOn(modules, "dynamicImport").mockImplementation(async (pkg) => {
+      if (pkg === "@hyperttp/transport-node") return { FetchTransport };
+      throw createModuleNotFoundError(pkg);
+    });
+    await expect(resolveTransport("rest", { http2: true })).rejects.toThrow(
+      "No transport available",
+    );
+    if (CURRENT_RUNTIME === "bun") {
+      expect(imports).toHaveBeenCalledWith("@hyperttp/transport-bun");
+    }
+  });
+
+  it("rejects a runtime adapter that declares only HTTP/1.1 and disposes it before fallback", async () => {
+    const destroy = vi.fn();
+    class Http1Only {
+      execute = vi.fn();
+      destroy = destroy;
+      supports(capability: string) {
+        return capability === "rest" || capability === "http/1.1";
+      }
+    }
+    const imports = vi.spyOn(modules, "dynamicImport").mockImplementation(async (pkg) => {
+      if (pkg === "@hyperttp/transport-node") return { Http2Transport };
+      return { BunTransport: Http1Only, UndiciTransport: Http1Only, DenoTransport: Http1Only };
+    });
+    const transport = await resolveTransport("rest", { http2: true });
+    try {
+      expect(transport).toBeInstanceOf(Http2Transport);
+      expect(destroy).toHaveBeenCalledOnce();
+      expect(imports).toHaveBeenCalledWith("@hyperttp/transport-node");
+    } finally {
+      await transport.destroy?.();
+    }
+  });
+
+  it("checks the requested role rather than the constructor name", async () => {
+    const supports = vi.fn(
+      (capability: string, role: TransportRole = "client") =>
+        capability === "rest" || (capability === "http/2" && role === "server"),
+    );
+    const customTransport = { execute: vi.fn(), listen: vi.fn(), supports };
+    await expect(resolveTransport("rest", { http2: true, customTransport })).rejects.toThrow(
+      "does not declare HTTP/2 support",
+    );
+    expect(
+      await resolveTransport("rest", {
+        http2: true,
+        requireListen: true,
+        customTransport,
+      }),
+    ).toBe(customTransport);
+    expect(supports).toHaveBeenCalledWith("http/2", "server");
+  });
+
+  it("keeps legacy custom transports usable without an explicit HTTP version requirement", async () => {
+    const customTransport = { execute: vi.fn(), protocols: ["rest"] };
+    expect(await resolveTransport("rest", { customTransport })).toBe(customTransport);
+    await expect(resolveTransport("rest", { http2: true, customTransport })).rejects.toThrow(
+      "does not declare HTTP/2 support",
     );
   });
 
@@ -187,8 +341,8 @@ describe("resolveTransport automatic selection", () => {
     expect(second).toBe(first);
   });
 
-  it("returns a fresh FetchTransport after resetCachedTransport when Undici is unavailable", async () => {
-    mockMissingUndiciTransport();
+  it("returns a fresh FetchTransport after resetCachedTransport when native REST transports are unavailable", async () => {
+    mockMissingNativeRestTransport();
     const first = await resolveTransport("rest");
     resetCachedTransport();
     const second = await resolveTransport("rest");
@@ -229,8 +383,8 @@ describe("resolveTransport automatic selection", () => {
     },
   );
 
-  it("defaults the protocol to REST with FetchTransport when Undici is unavailable", async () => {
-    mockMissingUndiciTransport();
+  it("defaults the protocol to REST with FetchTransport when native REST transports are unavailable", async () => {
+    mockMissingNativeRestTransport();
     const transport = await resolveTransport();
     expect(transport).toBeInstanceOf(FetchTransport);
     expect(transport.protocols).toContain("rest");
@@ -277,7 +431,7 @@ describe("resolveTransport automatic selection", () => {
   });
 
   it("keeps an automatically resolved FetchTransport alive for an extended core", async () => {
-    mockMissingUndiciTransport();
+    mockMissingNativeRestTransport();
     const parent = new HyperCore();
     await parent.getTransportName();
     const close = vi.spyOn(FetchTransport.prototype, "close");
@@ -324,6 +478,186 @@ describe("resolveTransport automatic selection", () => {
   });
 });
 
+describe("gRPC runtime transport selection", () => {
+  /**
+   * @ru Загружает изолированный менеджер с подменённой средой выполнения.
+   * @en Loads an isolated manager with mocked runtime detection.
+   * @param runtime - Runtime to expose before importing the manager.
+   * @returns Fresh manager and module loader for candidate mocks.
+   */
+  async function loadRuntime(runtime: "bun" | "deno" | "node" | "browser") {
+    vi.resetModules();
+    // Bun's global is non-configurable; its native case keeps the real runtime global.
+    if (CURRENT_RUNTIME !== "bun") {
+      vi.stubGlobal("Bun", runtime === "bun" ? {} : undefined);
+    }
+    vi.stubGlobal("Deno", runtime === "deno" ? {} : undefined);
+    if (runtime === "browser") vi.stubGlobal("process", undefined);
+    const manager = await import("../src/transports/manager.js");
+    const loader = await import("../src/utils/modules.js");
+    expect(manager.CURRENT_RUNTIME).toBe(runtime);
+    return { manager, loader };
+  }
+
+  afterEach(() => vi.resetModules());
+
+  describe.each([
+    ["bun", "@hyperttp/transport-bun", "BunTransport"],
+    ["deno", "@hyperttp/transport-deno", "DenoTransport"],
+    ["node", "@hyperttp/transport-undici", "UndiciTransport"],
+  ] as const)("%s", (runtime, pkg, exportName) => {
+    const runtimeIt = it.skipIf(CURRENT_RUNTIME === "bun" && runtime !== "bun");
+    runtimeIt.each([false, true])(
+      "prefers a compatible common transport (server=%s)",
+      async (requireListen) => {
+        const { manager, loader } = await loadRuntime(runtime);
+        const received: unknown[] = [];
+        const supports = vi.fn(
+          (capability: string, role: TransportRole) =>
+            role === (requireListen ? "server" : "client") &&
+            ["rest", "grpc", "http/2"].includes(capability),
+        );
+        class CommonTransport {
+          execute = vi.fn();
+          listen = vi.fn();
+          supports = supports;
+          constructor(options: unknown) {
+            received.push(options);
+          }
+        }
+        const imports = vi.spyOn(loader, "dynamicImport").mockImplementation(async (specifier) => {
+          if (specifier === pkg) return { [exportName]: CommonTransport };
+          throw createModuleNotFoundError(specifier);
+        });
+        const network = { timeout: 123, http2: false };
+        const options = { requireListen, network, http2: false };
+        expect(await manager.resolveTransport("grpc", options)).toBeInstanceOf(CommonTransport);
+        expect(
+          await manager.resolveTransportForProtocols(["rest", "grpc"], options),
+        ).toBeInstanceOf(CommonTransport);
+        expect(received).toHaveLength(2);
+        for (const value of received) {
+          expect(value).toMatchObject({ network: { timeout: 123, http2: true } });
+        }
+        expect(network.http2).toBe(false);
+        expect(options.http2).toBe(false);
+        expect(supports).toHaveBeenCalledWith("grpc", requireListen ? "server" : "client");
+        expect(supports).toHaveBeenCalledWith("http/2", requireListen ? "server" : "client");
+        expect(imports).not.toHaveBeenCalledWith("@hyperttp/transport-node");
+        expect(imports).not.toHaveBeenCalledWith("@hyperttp/transport-grpc");
+      },
+    );
+
+    runtimeIt.each(["missing", "protocol", "http2", "role"] as const)(
+      "falls back when the common adapter fails %s compatibility",
+      async (failure) => {
+        const { manager, loader } = await loadRuntime(runtime);
+        const destroy = vi.fn();
+        class CommonTransport {
+          execute = vi.fn();
+          listen = vi.fn();
+          destroy = destroy;
+          supports(capability: string, role: TransportRole) {
+            if (failure === "protocol" && capability === "grpc") return false;
+            if (failure === "http2" && capability === "http/2") return false;
+            return failure !== "role" || role === "client";
+          }
+        }
+        class SharedTransport {
+          execute = vi.fn();
+          listen = vi.fn();
+          supports() {
+            return true;
+          }
+        }
+        const imports = vi.spyOn(loader, "dynamicImport").mockImplementation(async (specifier) => {
+          if (specifier === pkg && failure !== "missing") return { [exportName]: CommonTransport };
+          if (specifier === "@hyperttp/transport-node") return { Http2Transport: SharedTransport };
+          throw createModuleNotFoundError(specifier);
+        });
+        expect(
+          await manager.resolveTransportForProtocols(["rest", "grpc"], { requireListen: true }),
+        ).toBeInstanceOf(SharedTransport);
+        expect(destroy).toHaveBeenCalledTimes(failure === "missing" ? 0 : 1);
+        expect(imports).toHaveBeenCalledWith("@hyperttp/transport-node");
+      },
+    );
+
+    runtimeIt("rejects gRPC without declared HTTP/2 even when http2 is omitted", async () => {
+      const { manager, loader } = await loadRuntime(runtime);
+      class GrpcOnly {
+        execute = vi.fn();
+        supports(capability: string) {
+          return capability === "grpc";
+        }
+      }
+      vi.spyOn(loader, "dynamicImport").mockImplementation(async () => ({
+        [exportName]: GrpcOnly,
+        Http2Transport: GrpcOnly,
+        FetchTransport: GrpcOnly,
+      }));
+      await expect(manager.resolveTransport("grpc")).rejects.toThrow("No transport available");
+      const customTransport = new GrpcOnly();
+      await expect(manager.resolveTransport("grpc", { customTransport })).rejects.toThrow(
+        "does not declare HTTP/2 support",
+      );
+      await expect(
+        manager.resolveTransportForProtocols(["grpc", "grpc"], { customTransport }),
+      ).rejects.toThrow("does not declare HTTP/2 support");
+      const supports = vi.fn(
+        (capability: string, role: TransportRole) =>
+          capability === "grpc" || (capability === "http/2" && role === "server"),
+      );
+      const compatible = { execute: vi.fn(), listen: vi.fn(), supports };
+      await expect(
+        manager.resolveTransport("grpc", { customTransport: compatible }),
+      ).rejects.toThrow("does not declare HTTP/2 support");
+      expect(
+        await manager.resolveTransport("grpc", {
+          customTransport: compatible,
+          requireListen: true,
+        }),
+      ).toBe(compatible);
+      const restOnly = {
+        execute: vi.fn(),
+        supports: (capability: string) => capability !== "grpc",
+      };
+      await expect(manager.resolveTransport("grpc", { customTransport: restOnly })).rejects.toThrow(
+        'does not support protocol "grpc"',
+      );
+    });
+  });
+
+  it.skipIf(CURRENT_RUNTIME === "bun")(
+    "auto-selects BrowserGrpcTransport only for browser clients without requiring HTTP/2",
+    async () => {
+      const { manager, loader } = await loadRuntime("browser");
+      const supports = vi.fn((capability: string) => capability === "grpc");
+      class BrowserGrpcTransport {
+        execute = vi.fn();
+        listen = vi.fn();
+        supports = supports;
+      }
+      const imports = vi.spyOn(loader, "dynamicImport").mockImplementation(async (specifier) => {
+        if (specifier === "@hyperttp/transport-grpc") return { BrowserGrpcTransport };
+        throw createModuleNotFoundError(specifier);
+      });
+      expect(await manager.resolveTransport("grpc", { http2: true })).toBeInstanceOf(
+        BrowserGrpcTransport,
+      );
+      expect(supports).not.toHaveBeenCalledWith("http/2", "client");
+      const customTransport = new BrowserGrpcTransport();
+      expect(await manager.resolveTransport("grpc", { customTransport })).toBe(customTransport);
+      imports.mockClear();
+      await expect(manager.resolveTransport("grpc", { requireListen: true })).rejects.toThrow(
+        "No transport available",
+      );
+      expect(imports).not.toHaveBeenCalledWith("@hyperttp/transport-grpc");
+      expect(imports).not.toHaveBeenCalledWith("@hyperttp/transport-node");
+    },
+  );
+});
+
 describe("transport cache isolation", () => {
   it("does not leak a custom transport into an empty default cache", async () => {
     const custom = { execute: vi.fn() } as unknown as HyperTransport;
@@ -367,6 +701,37 @@ describe("transport cache isolation", () => {
     expect(constructed).toEqual([firstConfig, secondConfig]);
     expect(getCachedTransport("rest", { cacheKey })).toBe(first);
     expect(getCachedTransport("rest")).toBeUndefined();
+  });
+
+  it("isolates multi-protocol client and server capability checks, including pending resolutions", async () => {
+    class ClientOnly {
+      execute = vi.fn();
+      supports(_capability: string, role: TransportRole = "client") {
+        return role === "client";
+      }
+    }
+    class ServerOnly {
+      execute = vi.fn();
+      listen = vi.fn();
+      supports(_capability: string, role: TransportRole = "client") {
+        return role === "server";
+      }
+    }
+    vi.spyOn(modules, "dynamicImport").mockImplementation(async (pkg) =>
+      pkg === "@hyperttp/transport-node" ? { Http2Transport: ServerOnly } : { default: ClientOnly },
+    );
+    const cacheKey = {};
+    const clientConfig = { cacheKey };
+    const serverConfig = { cacheKey, requireListen: true };
+    const [client, server] = await Promise.all([
+      resolveTransportForProtocols(["rest", "grpc"], clientConfig),
+      resolveTransportForProtocols(["grpc", "rest"], serverConfig),
+    ]);
+    expect(client).toBeInstanceOf(ClientOnly);
+    expect(server).toBeInstanceOf(ServerOnly);
+    expect(getCachedTransport(["grpc", "rest"], clientConfig)).toBe(client);
+    expect(getCachedTransport(["rest", "grpc"], serverConfig)).toBe(server);
+    expect(await resolveTransportForProtocols(["rest", "grpc"], serverConfig)).toBe(server);
   });
 
   it("isolates automatic transport options across independent cores", async () => {

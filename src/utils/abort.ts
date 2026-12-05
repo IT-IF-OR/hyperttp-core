@@ -3,8 +3,11 @@
  * @en Creates an AbortSignal with timeout and user abort signal binding.
  * @param userSignal - Optional external abort signal.
  * @param timeoutMs - Timeout in milliseconds.
- * @param meta - Metadata object receiving the cleanup function.
- * @returns AbortSignal bound to the timeout and user signal.
+ * @param meta - Metadata object receiving an idempotent timer/listener cleanup function.
+ * @param timeoutReason - Abort reason or a factory evaluated when the timer fires;
+ * nullish results use a TimeoutError DOMException.
+ * @returns A new signal forwarding user cancellation or the timeout reason.
+ * Its isTimeout flag is set only when the timer fires.
  */
 export function createTimeoutSignal(
   userSignal: AbortSignal | undefined,
@@ -55,9 +58,11 @@ export function createTimeoutSignal(
  * @ru Применяет тайм-аут к сигналу отмены.
  * @en Applies a timeout to the abort signal.
  * @param signal - Optional external abort signal.
- * @param timeout - Timeout in milliseconds (skip if null/<=0).
- * @param meta - Metadata object receiving the cleanup function.
- * @returns New abort signal with timeout, or the original signal.
+ * @param timeout - Timeout in milliseconds; nullish or non-positive values skip wrapping.
+ * @param meta - Metadata object receiving cleanup only when a timeout is applied.
+ * @param timeoutReason - Abort reason or a factory evaluated when the timer fires;
+ * nullish results use a TimeoutError DOMException.
+ * @returns A new timeout signal, or the original signal (including undefined) when skipped.
  */
 export function applyTimeout(
   signal: AbortSignal | undefined,

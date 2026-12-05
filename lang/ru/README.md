@@ -70,7 +70,7 @@ observability и другие политики запросов должны б�
 npm install @hyperttp/core @hyperttp/types
 ```
 
-Ядру требуется `@hyperttp/types@^0.5.0`. Общие контракты lifecycle и плагинов находятся
+Ядру требуется `@hyperttp/types@^0.5.8`. Общие контракты lifecycle и плагинов находятся
 в этом пакете: `CorePluginFactory`, `RequestOutcome`, `ServerPluginContext`,
 `ServerRequestOutcome`. Для идентификаторов протокола используйте `HyperProtocolName`;
 `SenderProtocol` сохранён как deprecated alias для совместимости.
@@ -252,6 +252,28 @@ Custom transport не попадает в default cache независимых �
 `@hyperttp/transport-node` поддерживает REST-клиент и `listen()` в Node.js; Bun и Deno используют его
 только если их runtime-транспорты недоступны. Браузер и edge-среды используют subpath
 `@hyperttp/transport-node/fetch`, который не затягивает Node.js server и HTTP/2-модули в browser bundle.
+
+Для REST-клиентов с верхнеуровневым `http2: true` ядро сначала пробует HTTP/2-адаптер
+текущей среды: `BunTransport` в Bun, `UndiciTransport` в Node.js и `DenoTransport`
+в Deno. Если пакет недоступен или несовместим, используется `Http2Transport`.
+HTTP/2-клиент Bun находится внутри того же `BunTransport` и использует реализацию
+`node:http2` в Bun вместо исходящего `fetch`. Ядро передаёт `http2: true` как
+`network.http2: true`, не изменяя конфигурацию вызывающего кода. Это переопределяет
+конфликтующий `network.http2`.
+
+Кандидаты объявляют прикладные протоколы и версии HTTP через
+`supports(capability, role)`, например `supports("rest", "client")` и
+`supports("http/2", "server")`. По умолчанию роль — `"client"`. Выбор проверяет
+эти объявления, а не имена конструкторов. Возможность `"http/3"` зарезервирована,
+но пока не поддерживается поставляемыми транспортами. Кастомный транспорт также
+должен явно объявить поддержку HTTP/2, если она запрошена.
+
+Для REST-серверов с HTTP/2 в Bun приоритет у `BunTransport`; Node.js и Deno используют
+`Http2Transport`. Для gRPC и общего REST/gRPC-транспорта по-прежнему нужен
+`Http2Transport`. Отсутствие HTTP/2-адаптеров не приводит к незаметному выбору общего
+fetch-fallback. В браузере согласованием HTTP управляет сам браузер. Нативные клиенты
+могут согласовать HTTP/1.1 с сервером без HTTP/2; Undici поддерживает HTTP/2 через
+HTTPS ALPN, но не cleartext h2c.
 
 Транспорт можно передать явно:
 

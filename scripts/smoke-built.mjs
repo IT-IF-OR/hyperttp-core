@@ -1,8 +1,8 @@
 import { RestProtocol } from "@hyperttp/protocol-rest";
 import assert from "node:assert/strict";
 import { HyperCore } from "../dist/index.js";
-import { withInflight } from "../../hyperttp-inflight/dist/index.js";
-import { withQueue } from "../../hyperttp-queue/dist/index.js";
+import { withInflight } from "@hyperttp/inflight";
+import { withQueue } from "@hyperttp/queue";
 
 function deferred() {
   let resolve;

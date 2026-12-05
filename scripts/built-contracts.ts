@@ -1,8 +1,8 @@
 import { RestProtocol } from "@hyperttp/protocol-rest";
 import { HyperCore } from "../dist/index.js";
 import type { CorePluginFactory } from "../dist/index.js";
-import { withInflight } from "../../hyperttp-inflight/dist/index.js";
-import { withQueue } from "../../hyperttp-queue/dist/index.js";
+import { withInflight } from "@hyperttp/inflight";
+import { withQueue } from "@hyperttp/queue";
 import type {
   HyperPlugin,
   RequestContext,

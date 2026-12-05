@@ -1,5 +1,11 @@
 import { describe, expectTypeOf, it } from "vitest";
-import type { IHyperCore, TransportServer, UniversalResponse } from "@hyperttp/types";
+import type {
+  IHyperCore,
+  TransportCapability,
+  TransportCapabilityMap,
+  TransportServer,
+  UniversalResponse,
+} from "@hyperttp/types";
 import { HyperCore } from "../src/index.js";
 
 interface ApiInput {
@@ -19,6 +25,9 @@ interface ApiServerResponse {
 }
 
 declare module "@hyperttp/types" {
+  interface TransportCapabilityMap {
+    "api-types-test-capability": true;
+  }
   interface ProtocolInputMap {
     "api-types-test": ApiInput;
   }
@@ -109,6 +118,12 @@ function listenContracts(concrete: HyperCore, abstract: IHyperCore): void {
 }
 
 describe("public API compile-time contracts", () => {
+  it("extends transport capabilities through module augmentation", () => {
+    expectTypeOf<TransportCapabilityMap["api-types-test-capability"]>().toEqualTypeOf<true>();
+    expectTypeOf<"api-types-test-capability">().toExtend<keyof TransportCapabilityMap>();
+    expectTypeOf<"api-types-test-capability">().toExtend<TransportCapability>();
+  });
+
   it("checks class, interface, and augmented listen signatures without executing them", () => {
     expectTypeOf(classSendContracts).toBeFunction();
     expectTypeOf(interfaceSendContracts).toBeFunction();

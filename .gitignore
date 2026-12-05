@@ -46,5 +46,11 @@ coverage/
 # Linux
 *~
 
+# Benchmark reports and profiler output
+benchmarks/*.results.json
+benchmarks/*.results.txt
+benchmarks/*.cpuprofile
+benchmarks/*.heapprofile
+
 # Serena
 .serena

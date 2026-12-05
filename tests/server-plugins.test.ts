@@ -12,7 +12,7 @@ const raw: TransportRequest = { protocol: "rest", method: "GET", url: "/original
 
 async function start(
   plugins: HyperPlugin[],
-  handler: () => { body: string } = () => ({ body: "ok" }),
+  handler: () => { body: string } | Promise<{ body: string }> = () => ({ body: "ok" }),
 ) {
   let onRequest: TransportListenOptions["onRequest"];
   const core = new HyperCore(
@@ -34,6 +34,193 @@ async function start(
 const recovered: TransportResponse = { status: 503, headers: {}, body: "recovered" };
 
 describe("server plugin lifecycle", () => {
+  it.each([false, true])(
+    "observes settlement hook installation and replacement after listen (async response: %s)",
+    async (asyncResponse) => {
+      const plugin: HyperPlugin = {
+        name: "dynamic-settlement",
+        onServerResponse: () => (asyncResponse ? Promise.resolve(undefined) : undefined),
+      };
+      const { core, request } = await start([plugin]);
+      const first = vi.fn();
+      const replacement = vi.fn();
+      try {
+        await request();
+        plugin.onServerSettled = first;
+        const response = await request();
+        expect(first).toHaveBeenCalledExactlyOnceWith(
+          { ok: true, response },
+          raw,
+          expect.anything(),
+          expect.anything(),
+        );
+        plugin.onServerSettled = replacement;
+        const nextResponse = await request();
+        expect(first).toHaveBeenCalledOnce();
+        expect(replacement).toHaveBeenCalledExactlyOnceWith(
+          { ok: true, response: nextResponse },
+          raw,
+          expect.anything(),
+          expect.anything(),
+        );
+        delete plugin.onServerSettled;
+        await request();
+        expect(replacement).toHaveBeenCalledOnce();
+      } finally {
+        await core.destroy();
+      }
+    },
+  );
+  it.each(Array.from({ length: 8 }, (_, mask) => mask))(
+    "resumes asynchronous hooks once and preserves request replacement (mask %s)",
+    async (mask) => {
+      const events: string[] = [];
+      const signal = new AbortController().signal;
+      const transformed = { ...raw, url: "/replaced", signal };
+      const response = { ...recovered, status: 202 };
+      let context: unknown;
+      const { core, request } = await start([
+        {
+          name: "first",
+          onServerRequest(_raw, _plugin, ctx) {
+            context = ctx;
+            events.push("request-1");
+            return mask & 1 ? Promise.resolve(transformed) : transformed;
+          },
+          onServerResponse(_response, req, _plugin, ctx) {
+            expect(req).toBe(transformed);
+            expect(ctx).toBe(context);
+            expect(ctx.signal).toBe(signal);
+            events.push("response-1");
+            return mask & 2 ? Promise.resolve(response) : response;
+          },
+          onServerSettled(outcome) {
+            expect(outcome).toEqual({ ok: true, response });
+            events.push("settled-1");
+            return mask & 4 ? Promise.reject(new Error("cleanup")) : undefined;
+          },
+        },
+        {
+          name: "second",
+          onServerRequest(req) {
+            expect(req).toBe(transformed);
+            events.push("request-2");
+          },
+          onServerResponse(res) {
+            expect(res).toBe(response);
+            events.push("response-2");
+          },
+          onServerSettled() {
+            events.push("settled-2");
+          },
+        },
+      ]);
+      try {
+        expect(await request()).toBe(response);
+        expect(events).toEqual([
+          "request-1",
+          "request-2",
+          "response-1",
+          "response-2",
+          "settled-1",
+          "settled-2",
+        ]);
+      } finally {
+        await core.destroy();
+      }
+    },
+  );
+
+  it.each(["request", "handler", "response"] as const)(
+    "recovers asynchronous %s failures without replaying response hooks",
+    async (stage) => {
+      const failure = new Error(stage);
+      const onResponse = vi.fn(() =>
+        stage === "response" ? Promise.reject(failure) : Promise.resolve(undefined),
+      );
+      const onError = vi.fn((_error: unknown) => Promise.resolve(recovered));
+      const settled = vi.fn();
+      const { core, request } = await start(
+        [
+          {
+            name: "async-failure",
+            onServerRequest: () =>
+              stage === "request" ? Promise.reject(failure) : Promise.resolve(undefined),
+            onServerResponse: onResponse,
+            onServerError: onError,
+            onServerSettled: settled,
+          },
+        ],
+        () => (stage === "handler" ? Promise.reject(failure) : Promise.resolve({ body: "ok" })),
+      );
+      try {
+        expect(await request()).toBe(recovered);
+        expect(onError).toHaveBeenCalledOnce();
+        expect(onError.mock.calls[0]?.[0]).toBe(failure);
+        expect(onResponse).toHaveBeenCalledOnce();
+        expect(settled).toHaveBeenCalledOnce();
+      } finally {
+        await core.destroy();
+      }
+    },
+  );
+  it.each([false, true])(
+    "awaits asynchronous handlers with server hooks: %s",
+    async (withHooks) => {
+      const events: string[] = [];
+      const { core, request } = await start(
+        withHooks
+          ? [
+              {
+                name: "async-hooks",
+                async onServerRequest() {
+                  await Promise.resolve();
+                  events.push("request");
+                },
+                async onServerResponse(response) {
+                  await Promise.resolve();
+                  events.push("response");
+                  return { ...response, status: 202 };
+                },
+                async onServerSettled(outcome) {
+                  await Promise.resolve();
+                  expect(outcome.ok).toBe(true);
+                  events.push("settled");
+                },
+              },
+            ]
+          : [{ name: "empty" }],
+        async () => {
+          await Promise.resolve();
+          events.push("handler");
+          return { body: "async" };
+        },
+      );
+      try {
+        const response = await request();
+        expect(response.status).toBe(withHooks ? 202 : 200);
+        expect(events).toEqual(
+          withHooks ? ["request", "handler", "response", "settled"] : ["handler"],
+        );
+      } finally {
+        await core.destroy();
+      }
+    },
+  );
+
+  it("recognizes server hooks added to an existing plugin after listen", async () => {
+    const plugin: HyperPlugin = { name: "late-hook" };
+    const { core, request } = await start([plugin]);
+    try {
+      await request();
+      const hook = vi.fn();
+      plugin.onServerRequest = hook;
+      await request();
+      expect(hook).toHaveBeenCalledOnce();
+    } finally {
+      await core.destroy();
+    }
+  });
   it("transforms incoming raw requests and serialized outgoing responses with a shared context", async () => {
     const seen: unknown[] = [];
     const signal = new AbortController().signal;

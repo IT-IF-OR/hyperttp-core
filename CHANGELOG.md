@@ -1,5 +1,46 @@
 # Changelog
 
+## [3.1.3] - 2026-12-02
+
+### Performance
+
+- Build separate client request, response, and error hook plans during plugin registration, avoiding scans of unrelated hooks on every request.
+- Run synchronous client request and response hooks without an async continuation until a hook returns a thenable.
+- Replace request-transformation tracking maps with lazily allocated, indexed hook-request arrays.
+- Reduce request-context allocations by avoiding eagerly initialized optional fields and storing the first settlement callback without an array.
+- Run synchronous settlement callbacks without unnecessary Promise continuations while preserving callback order and error reporting.
+- Add synchronous server pipeline fast paths for receiver stages and server hooks, entering async continuations only when needed.
+- Move server pipeline continuation helpers out of the per-request path and simplify single-protocol routing and server-context initialization.
+
+### Changed
+
+- Update the `@hyperttp/types` dependency requirement to `^0.5.8`.
+- Select transports by role-aware `supports(capability, role)` declarations for application protocols and HTTP versions. Explicit HTTP/2 requests, including custom transports, require declared HTTP/2 support; legacy custom transports remain usable without an HTTP version requirement.
+- Prefer runtime-specific HTTP/2 REST clients (BunTransport on Bun, Undici on Node.js and native Deno), with Http2Transport as the fallback. BunTransport implements its HTTP/2 client inside the existing transport using Bun's node:http2 compatibility backend; Bun REST listeners also prefer BunTransport. Native gRPC and shared REST/gRPC prefer common runtime transports only when they declare every requested protocol and HTTP/2 for the requested role, otherwise falling back to Http2Transport.
+- Require declared HTTP/2 support for native gRPC, including custom transports, even without `http2: true`; enable adapter `network.http2` for automatic native gRPC selection without mutating caller options. HTTP/2 alone does not establish the gRPC binary/trailers contract. Browser gRPC clients auto-select `BrowserGrpcTransport` from `@hyperttp/transport-grpc` without a native HTTP/2 requirement; this candidate is not used for listeners.
+- Forward top-level `http2: true` to adapter `network.http2` without mutating caller options, overriding a conflicting nested value. Do not silently select generic HTTP/1-only client fallbacks when HTTP/2 adapters are unavailable; browser negotiation is unchanged. Native adapters may still negotiate HTTP/1.1 with the peer; Undici HTTP/2 requires HTTPS ALPN rather than h2c.
+- Snapshot client hook callbacks after plugin setup during registration. Each in-flight request retains its original hook plan; plugins registered during execution affect subsequent requests only. Mutating client hook methods after registration does not update the captured callbacks.
+- Keep server hook discovery dynamic so changes to existing server plugin methods remain visible after listening starts.
+
+### Fixed
+
+- Isolate multi-protocol transport caches and pending resolutions by client/server role so cached client capabilities cannot bypass listener validation.
+- Preserve request replacement and context signal synchronization when resuming asynchronous client and server hooks.
+- Keep response-only hooks from being replayed after error recovery and preserve the original hook plan throughout an in-flight request.
+- Start queued background response hooks before request settlement, allowing synchronous cleanup registration without awaiting their asynchronous work.
+- Recognize missing optional-package diagnostics from Deno and the Vite runner so protocol and transport resolution can handle unavailable packages correctly.
+
+### Internal
+
+- Complete bilingual Russian/English JSDoc throughout the core source, keeping parameter, return, and error tags in English.
+- Add regression coverage for mixed synchronous/asynchronous hooks, request replacement, settlement callbacks, background hook ordering, server error recovery, and plugin registration during execution.
+- Expand microbenchmarks with client allocation sampling, server hook overhead scenarios, a real-plugin chain, and runtime comparison reports. Allocation results are profiler estimates, not exact byte counts or a guaranteed per-request budget.
+
+### Tooling
+
+- Run plugin integration benchmarks and built-package settlement smoke tests against published plugin dependencies instead of sibling source/build imports.
+- Create a missing `v<version>` tag after quality, runtime, browser-bundle, and package-consumer CI jobs succeed on a push to `main`; preserve existing tags.
+
 ## [3.1.2] - 2026-11-26
 
 ### Performance
