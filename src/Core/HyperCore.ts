@@ -1630,17 +1630,14 @@ export class HyperCore implements IHyperCore {
     protocols: readonly HyperProtocolName[],
   ): Promise<HyperTransport> {
     const { protocols: _, ...transportConfig } = this.config;
-    const transport =
-      this.fixedTransport && typeof this.fixedTransport.listen === "function"
-        ? this.fixedTransport
-        : await resolveTransportForProtocols(protocols, {
-            ...transportConfig,
-            cacheKey: this.config,
-            customTransport: this.fixedTransport ?? this.config.customTransport,
-            requireListen: true,
-            logger: this.config.logger,
-            verbose: this.config.verbose,
-          });
+    const transport = await resolveTransportForProtocols(protocols, {
+      ...transportConfig,
+      cacheKey: this.config,
+      customTransport: this.fixedTransport ?? this.config.customTransport,
+      requireListen: true,
+      logger: this.config.logger,
+      verbose: this.config.verbose,
+    });
 
     if (!this.transportSupportsAll(transport, protocols)) {
       throw new HyperClientError(
@@ -1668,7 +1665,7 @@ export class HyperCore implements IHyperCore {
   ): boolean {
     return protocols.every((protocol) =>
       typeof transport.supports === "function"
-        ? transport.supports(protocol)
+        ? transport.supports(protocol, "server")
         : (transport.protocols?.includes(protocol) ?? true),
     );
   }

@@ -1,6 +1,13 @@
 # Changelog
 
-## [3.1.4]
+## [3.1.5] - 2026-12-06
+
+### Fixed
+
+- Check transport protocol capabilities with the `server` role when resolving listener transports, instead of relying on the default `client` role.
+- Route fixed listener transports through the shared transport resolver, ensuring consistent validation of server-side protocol support, listener capability, and required HTTP/2 support.
+
+## [3.1.4] - 2026-12-06
 
 ### Fixed
 

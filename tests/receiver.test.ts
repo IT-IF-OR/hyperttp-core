@@ -9,9 +9,11 @@ import type {
   TransportListenOptions,
   TransportRequest,
   TransportResponse,
+  TransportRole,
   TransportServer,
 } from "@hyperttp/types";
 import type { RestServerResponse } from "@hyperttp/protocol-rest";
+import type {} from "@hyperttp/transport-node";
 
 function createModuleNotFoundError(specifier: string): Error {
   return Object.assign(
@@ -201,7 +203,14 @@ describe("HyperCore.listen (server role)", () => {
     await core.destroy();
   });
   it("serves REST and gRPC through one listener", async () => {
-    const transport = new MockServerTransport();
+    const transport = Object.assign(new MockServerTransport(), {
+      supports(capability: string, role: TransportRole = "client") {
+        return (
+          role === "server" &&
+          (capability === "rest" || capability === "grpc" || capability === "http/2")
+        );
+      },
+    });
     const restReceiver = {
       protocol: "rest" as const,
       receive: (request: TransportRequest) => request,
@@ -359,5 +368,70 @@ describe("HyperCore.listen (server role)", () => {
 
     expect(transport.closed).toBe(true);
     expect(transport.closeSpy).toHaveBeenCalled();
+  });
+
+  it("accepts a fixed transport that supports only the server role", async () => {
+    const supports = vi.fn(
+      (capability: string, role: TransportRole = "client") =>
+        capability === "rest" && role === "server",
+    );
+
+    const transport = Object.assign(new MockServerTransport(), { supports });
+    const core = new HyperCore({ protocols: [RestProtocol] }, transport);
+
+    try {
+      const server = await core.listen({ protocol: "rest" });
+
+      expect(server).toBeDefined();
+      expect(supports).toHaveBeenCalledWith("rest", "server");
+
+      await server.close();
+    } finally {
+      await core.destroy();
+    }
+  });
+
+  it("rejects a fixed client-only transport for server listeners", async () => {
+    const supports = vi.fn(
+      (capability: string, role: TransportRole = "client") =>
+        capability === "rest" && role === "client",
+    );
+
+    const transport = Object.assign(new MockServerTransport(), { supports });
+    const listen = vi.spyOn(transport, "listen");
+    const core = new HyperCore({ protocols: [RestProtocol] }, transport);
+
+    try {
+      await expect(core.listen({ protocol: "rest" })).rejects.toThrow(
+        'Custom transport does not support protocol "rest"',
+      );
+
+      expect(supports).toHaveBeenCalledWith("rest", "server");
+      expect(listen).not.toHaveBeenCalled();
+    } finally {
+      await core.destroy();
+    }
+  });
+
+  it("validates HTTP/2 support for a fixed server transport", async () => {
+    const supports = vi.fn(
+      (capability: string, role: TransportRole = "client") =>
+        capability === "rest" || (capability === "http/2" && role === "client"),
+    );
+
+    const transport = Object.assign(new MockServerTransport(), { supports });
+    const listen = vi.spyOn(transport, "listen");
+    const core = new HyperCore({ protocols: [RestProtocol], http2: true }, transport);
+
+    try {
+      await expect(core.listen({ protocol: "rest" })).rejects.toThrow(
+        "does not declare HTTP/2 support",
+      );
+
+      expect(supports).toHaveBeenCalledWith("http/2", "server");
+      expect(listen).not.toHaveBeenCalled();
+    } finally {
+      await core.destroy();
+    }
   });
 });
