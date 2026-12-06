@@ -1,0 +1,7 @@
+{
+  "version": 3,
+  "sources": ["../../src/Core/index.ts"],
+  "sourcesContent": ["/**\n * @ru Точка входа класса оркестрации клиентских запросов и серверных обработчиков.\n * @en Entry point for the client-request and server-handler orchestration class.\n */\nexport { HyperCore } from \"./HyperCore.js\";\n"],
+  "mappings": "aAIA,OAAS,cAAiB",
+  "names": []
+}

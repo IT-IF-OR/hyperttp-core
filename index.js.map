@@ -1,0 +1,7 @@
+{
+  "version": 3,
+  "sources": ["../src/index.ts"],
+  "sourcesContent": ["/**\n * @ru Публичная точка входа ядра: оркестрация, ошибки, объединение конфигурации\n * и разрешение протокольных адаптеров. Транспорты загружаются по запросу.\n * @en Public core entry point: orchestration, errors, configuration merging\n * and protocol adapter resolution. Transports are loaded on demand.\n */\nexport { HyperCore } from \"./Core/index.js\";\nexport { HyperClientError, TimeoutError } from \"./utils/errors.js\";\nexport { deepMerge } from \"./utils/merge.js\";\nexport {\n  KNOWN_PROTOCOLS,\n  resetCachedProtocols,\n  resolveProtocol,\n  resolveReceiver,\n  resolveSender,\n} from \"./protocols/manager.js\";\n\nexport type { CorePluginFactory, ServerPluginContext, ServerRequestOutcome } from \"@hyperttp/types\";\n"],
+  "mappings": "aAMA,OAAS,cAAiB,kBAC1B,OAAS,iBAAkB,iBAAoB,oBAC/C,OAAS,cAAiB,mBAC1B,OACE,gBACA,qBACA,gBACA,gBACA,kBACK",
+  "names": []
+}

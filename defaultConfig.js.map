@@ -1,0 +1,7 @@
+{
+  "version": 3,
+  "sources": ["../src/defaultConfig.ts"],
+  "sourcesContent": ["import type { HyperClientOptions } from \"@hyperttp/types\";\n\n/**\n * @ru Конфигурация по умолчанию универсального ядра: без повторных попыток\n * и подробного логирования. Используется как основа конфигурации экземпляра.\n * @en Default universal core configuration: no retries or verbose logging.\n * Used as the base for each instance's configuration.\n */\nexport const defaultCoreConfig: HyperClientOptions = {\n  retry: {\n    maxRetries: 0,\n    baseDelay: 100,\n    maxDelay: 5000,\n    jitter: true,\n  },\n  verbose: false,\n};\n"],
+  "mappings": "aAQO,aAAM,kBAAwC,CACnD,MAAO,CACL,WAAY,EACZ,UAAW,IACX,SAAU,IACV,OAAQ,IAEV,QAAS",
+  "names": []
+}
